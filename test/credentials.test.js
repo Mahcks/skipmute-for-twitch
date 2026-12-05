@@ -12,12 +12,12 @@ function storage(values) {
     remove: async (keys) => { for (const key of [].concat(keys)) delete values[key]; }
   };
 }
-function background({ synced = {}, local = {}, consent = true, fetcher, clock = Date, timers = {} } = {}) {
+function background({ synced = {}, local = {}, session, consent = true, fetcher, clock = Date, timers = {} } = {}) {
   let permissions = consent;
   const requests = [];
   let alarm = null;
   const browser = {
-    storage: { sync: storage(synced), local: storage(local) },
+    storage: { sync: storage(synced), local: storage(local), ...(session && { session: storage(session) }) },
     permissions: { getAll: async () => ({ data_collection: permissions ? ['authenticationInfo', 'browsingActivity'] : [] }) },
     runtime: { getURL: (file) => `moz-extension://test/${file}` },
     alarms: {
@@ -28,6 +28,7 @@ function background({ synced = {}, local = {}, consent = true, fetcher, clock = 
   };
   const context = {
     __TVMS_TEST__: {}, browser, Date: clock, AbortController, setTimeout, clearTimeout, ...timers,
+    ...(session && { crypto: globalThis.crypto, TextEncoder }),
     fetch: async (url, options) => {
       requests.push(url);
       if (fetcher) return fetcher(url, options);
@@ -100,6 +101,44 @@ test('validation is refreshed hourly and alarms stop after consent removal', asy
   consent(false);
   await api.maintainCredentials();
   assert.equal(alarm(), null);
+});
+
+test('validation cache survives worker restarts without storing the token', async () => {
+  const session = {};
+  const credentials = { synced: { helixClientId: 'client' }, local: { helixToken: 'fixture-secret' } };
+  const first = background({ ...credentials, session });
+  assert.equal((await first.api.validateCredentials('client', 'fixture-secret')).ok, true);
+  assert.equal(JSON.stringify(session).includes('fixture-secret'), false);
+  const restarted = background({ ...credentials, session });
+  await restarted.api.maintainCredentials();
+  assert.equal((await restarted.api.loadHelixMutedSegments('123')).ok, true);
+  assert.equal(restarted.requests.filter((url) => url.includes('/validate')).length, 0);
+  assert.equal((await restarted.api.validateCredentials('client', 'other-token')).ok, true);
+  assert.equal(restarted.requests.filter((url) => url.includes('/validate')).length, 1);
+  restarted.consent(false);
+  await restarted.api.maintainCredentials();
+  assert.equal(Object.keys(session).length, 0);
+});
+
+test('concurrent validations share one request', async () => {
+  let release;
+  const runtime = background({
+    fetcher: async () => ({ ok: true, status: 200, json: () => new Promise((resolve) => {
+      release = () => resolve({ client_id: 'client', expires_in: 3600 });
+    }) })
+  });
+  const checks = [runtime.api.validateCredentials('client', 'fixture'), runtime.api.validateCredentials('client', 'fixture', true)];
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  release();
+  for (const result of await Promise.all(checks)) assert.equal(result.ok, true);
+  assert.equal(runtime.requests.length, 1);
+});
+
+test('missing Helix consent does not hide the Twitch metadata error', async () => {
+  const runtime = background({ synced: { helixClientId: 'client' }, local: { helixToken: 'fixture' },
+    fetcher: async () => ({ ok: false, status: 503 }) });
+  runtime.browser.permissions.getAll = async () => ({ data_collection: ['browsingActivity'] });
+  assert.equal((await runtime.api.loadMutedSegments('123')).error, 'Twitch metadata returned 503');
 });
 
 test('request timeout aborts even a stalled response body and returns actionable error', async () => {

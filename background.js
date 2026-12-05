@@ -1,7 +1,10 @@
 const browserApi = globalThis.browser ?? globalThis.chrome;
 const VALIDATION_ALARM = "tvms-validate-token";
+const VALIDATION_CACHE = "tvms-validation";
+const CONSENT_ERROR = "Allow API data access in settings";
 let migration = null;
 let validated = null;
+const pendingValidations = new Map();
 
 // Migrate on startup and before reads, even if the options page is never opened.
 function migrateCredentials() {
@@ -41,16 +44,65 @@ async function requestJson(url, headers, options = {}) {
   }
 }
 
+// The session cache is keyed by a hash so a second copy of the token is never stored.
+function canPersistValidation() {
+  return Boolean(browserApi.storage.session && globalThis.crypto?.subtle && globalThis.TextEncoder);
+}
+
+async function credentialKey(clientId, token) {
+  if (!canPersistValidation()) return `${clientId}\n${token}`;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${clientId}\n${token}`));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// MV3 workers are suspended after ~30s idle; storage.session keeps the cache across restarts.
+async function cachedValidation(key) {
+  if (validated?.key === key && Date.now() < validated.until) return validated.result;
+  if (!canPersistValidation()) return null;
+  try {
+    const stored = (await browserApi.storage.session.get({ [VALIDATION_CACHE]: null }))[VALIDATION_CACHE];
+    if (stored?.key === key && Date.now() < stored.until) {
+      validated = stored;
+      return stored.result;
+    }
+  } catch {}
+  return null;
+}
+
+async function rememberValidation(entry) {
+  validated = entry;
+  if (!canPersistValidation()) return;
+  try { await browserApi.storage.session.set({ [VALIDATION_CACHE]: entry }); } catch {}
+}
+
+async function forgetValidation() {
+  validated = null;
+  if (!browserApi.storage.session) return;
+  try { await browserApi.storage.session.remove(VALIDATION_CACHE); } catch {}
+}
+
 async function validateCredentials(clientId, token, force = false) {
   if (typeof clientId !== "string" || typeof token !== "string" || !clientId.trim() || !token.trim()) {
     return { ok: false, error: "Enter both a Client ID and OAuth token" };
   }
   clientId = clientId.trim();
   token = token.trim().replace(/^Bearer\s+/i, "");
-  if (!(await canUseApiData())) return { ok: false, error: "Allow API data access in settings" };
-  if (!force && validated?.clientId === clientId && validated.token === token && Date.now() < validated.until) {
-    return validated.result;
+  if (!(await canUseApiData())) return { ok: false, error: CONSENT_ERROR };
+  const key = await credentialKey(clientId, token);
+  if (!force) {
+    const cached = await cachedValidation(key);
+    if (cached) return cached;
   }
+  // Share one in-flight check between concurrent callers (startup, alarm, Helix fallback).
+  let request = pendingValidations.get(key);
+  if (!request) {
+    request = requestValidation(key, clientId, token).finally(() => pendingValidations.delete(key));
+    pendingValidations.set(key, request);
+  }
+  return request;
+}
+
+async function requestValidation(key, clientId, token) {
   try {
     const response = await requestJson("https://id.twitch.tv/oauth2/validate", { Authorization: `OAuth ${token}` });
     let result;
@@ -60,9 +112,9 @@ async function validateCredentials(clientId, token, force = false) {
     else if (response.payload.client_id !== clientId) result = { ok: false, error: "Client ID does not match this OAuth token" };
     else if (!Number.isFinite(response.payload.expires_in) || response.payload.expires_in <= 0) result = { ok: false, error: "OAuth token expired or invalid; replace it in settings" };
     else result = { ok: true };
-    if (!(await canUseApiData())) return { ok: false, error: "Allow API data access in settings" };
+    if (!(await canUseApiData())) return { ok: false, error: CONSENT_ERROR };
     const lifetime = result.ok ? Math.min(3600000, response.payload.expires_in * 1000) : 60000;
-    validated = { clientId, token, result, until: Date.now() + lifetime };
+    await rememberValidation({ key, result, until: Date.now() + lifetime });
     return result;
   } catch (error) {
     return { ok: false, error: error.message };
@@ -71,7 +123,7 @@ async function validateCredentials(clientId, token, force = false) {
 
 async function loadMutedSegments(videoId) {
   if (typeof videoId !== "string" || !/^\d+$/.test(videoId)) return { ok: false, error: "invalid VOD ID" };
-  if (!(await canUseApiData(["browsingActivity"]))) return { ok: false, error: "Allow API data access in settings" };
+  if (!(await canUseApiData(["browsingActivity"]))) return { ok: false, error: CONSENT_ERROR };
   let metadataError;
   try {
     // Twitch's public web client identifier is not an account credential.
@@ -103,13 +155,15 @@ async function loadMutedSegments(videoId) {
         !Number.isFinite(segment.offset) || segment.offset < 0 ||
         !Number.isFinite(segment.duration) || segment.duration <= 0 ||
         segment.offset + segment.duration > video.lengthSeconds)) throw new Error("Invalid Twitch muted metadata");
-    if (!(await canUseApiData(["browsingActivity"]))) return { ok: false, error: "Allow API data access in settings" };
+    if (!(await canUseApiData(["browsingActivity"]))) return { ok: false, error: CONSENT_ERROR };
     return { ok: true, source: "graphql", segments: segments.map(({ offset, duration }) => ({ offset, duration })) };
   } catch (error) {
     metadataError = error.message;
   }
   const fallback = await loadHelixMutedSegments(videoId);
-  return fallback.ok ? fallback : { ok: false, error: fallback.error ?? metadataError };
+  if (fallback.ok) return fallback;
+  // Helix is optional; missing Helix consent should not hide why Twitch metadata failed.
+  return { ok: false, error: fallback.error && fallback.error !== CONSENT_ERROR ? fallback.error : metadataError };
 }
 
 // Load optional official metadata without exposing credentials to the page script.
@@ -119,14 +173,14 @@ async function loadHelixMutedSegments(videoId) {
   if (!clientId || !token) return { ok: false, error: null };
   const validation = await validateCredentials(clientId, token);
   if (!validation.ok) return validation;
-  if (!(await canUseApiData())) return { ok: false, error: "Allow API data access in settings" };
+  if (!(await canUseApiData())) return { ok: false, error: CONSENT_ERROR };
   try {
     const response = await requestJson(`https://api.twitch.tv/helix/videos?id=${encodeURIComponent(videoId)}`, {
       "Client-Id": clientId,
       Authorization: `Bearer ${token}`
     });
     if (response.status === 401) {
-      validated = null;
+      await forgetValidation();
       return { ok: false, error: "OAuth token expired or invalid; replace it in settings" };
     }
     if (!response.ok) return { ok: false, error: `official API returned ${response.status}` };
@@ -151,7 +205,7 @@ async function canUseApiData(types = ["authenticationInfo", "browsingActivity"])
 async function maintainCredentials() {
   const { clientId, token } = await loadCredentials();
   if (!clientId || !token || !(await canUseApiData())) {
-    validated = null;
+    await forgetValidation();
     await browserApi.alarms.clear(VALIDATION_ALARM);
     return;
   }
@@ -183,8 +237,7 @@ if (globalThis.__TVMS_TEST__) {
   });
   browserApi.storage.onChanged.addListener((changes, area) => {
     if ((area === "sync" && "helixClientId" in changes) || (area === "local" && "helixToken" in changes)) {
-      validated = null;
-      void maintainCredentials().catch(() => {});
+      void forgetValidation().then(maintainCredentials).catch(() => {});
     }
   });
   browserApi.permissions.onAdded.addListener(() => { void maintainCredentials().catch(() => {}); });
