@@ -53,6 +53,13 @@ async function main() {
       timeout: 30_000
     });
 
+    // Timeline markers can still find segments when Twitch rotates the GraphQL query hash; fail loudly instead.
+    try {
+      await page.locator('#tvms-root .tvms-toggle[title*="Twitch metadata"]').waitFor({ state: "attached", timeout: 15_000 });
+    } catch {
+      throw new Error(`SkipMute did not load Twitch GraphQL metadata (status: "${await control.getAttribute("title")}"). The VideoPlayer_VODSeekbar persisted query hash in background.js may be outdated.`);
+    }
+
     console.log(`Live DOM check passed: SkipMute detected a muted segment on ${vodUrl}`);
     await page.waitForFunction(() => {
       const video = document.querySelector("video");
