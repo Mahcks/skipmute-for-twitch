@@ -1,6 +1,6 @@
 {
   "name": "twitch-vod-muted-skipper",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "license": "MIT",
   "description": "Browser extension that skips muted sections in Twitch VODs.",
