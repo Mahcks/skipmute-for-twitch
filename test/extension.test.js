@@ -324,6 +324,25 @@ test("trusted user input cancels Undo recovery and ordinary skip does not fight 
   assert.equal(video.currentTime, 20.35);
 });
 
+test("Twitch's 2^30-second placeholder duration is never used to place or cap skips", () => {
+  const { api } = loadContent();
+  const shown = { getAttribute: (name) => name === "data-a-value" ? "21682" : null };
+  const root = { querySelector: (selector) => selector === '[data-a-target="player-seekbar-duration"]' ? shown : null };
+  api.state.video = { duration: 2 ** 30, closest: () => root };
+  assert.equal(api.getVideoDuration(), 21682);
+  const track = { contains: () => true, style: { position: "relative" } };
+  const marker = { parentElement: track, style: { position: "absolute", left: "10%", width: "1%" } };
+  const segment = api.segmentFromMarkerStyles(marker, track);
+  assert.ok(Math.abs(segment.offset - 2168.2) < 1e-6 && Math.abs(segment.end - 2385.02) < 1e-6);
+
+  // Without the seekbar value, the placeholder is rejected instead of trusted.
+  api.state.video = { duration: 2 ** 30, closest: () => ({ querySelector: () => null }) };
+  assert.ok(Number.isNaN(api.getVideoDuration()));
+  assert.equal(api.segmentFromMarkerStyles(marker, track), null);
+  api.state.video = { duration: 1000 };
+  assert.equal(api.getVideoDuration(), 1000);
+});
+
 test("percentage markers require track ancestry and reject partial nested coordinate systems", () => {
   const { api } = loadContent();
   api.state.video = { duration: 1000 };

@@ -258,8 +258,21 @@
     renderOverlay();
   }
 
+  // Twitch's player sometimes reports a 2^30-second placeholder as video.duration for
+  // the whole session; the seekbar's duration element carries the VOD's real length.
+  const PLACEHOLDER_DURATION = 2 ** 30;
+
+  function getVideoDuration() {
+    if (!state.video) return NaN;
+    const root = typeof state.video.closest === "function" ? getPlayerScanRoot() : null;
+    const shown = Number(root?.querySelector?.('[data-a-target="player-seekbar-duration"]')?.getAttribute?.("data-a-value"));
+    if (Number.isFinite(shown) && shown > 0) return shown;
+    const duration = state.video.duration;
+    return Number.isFinite(duration) && duration > 0 && duration < PLACEHOLDER_DURATION ? duration : NaN;
+  }
+
   function extractTimelineMutedSegments() {
-    if (!state.video || !Number.isFinite(state.video.duration) || state.video.duration <= 0) {
+    if (!state.video || !Number.isFinite(getVideoDuration())) {
       return [];
     }
 
@@ -315,13 +328,15 @@
     const widthRatio = rawWidthRatio == null || leftRatio == null ? null : Math.min(rawWidthRatio, 1 - leftRatio);
     if (leftRatio == null || widthRatio == null || widthRatio <= 0) return null;
 
-    const duration = widthRatio * state.video.duration;
+    const total = getVideoDuration();
+    if (!Number.isFinite(total)) return null;
+    const duration = widthRatio * total;
     if (duration < 0.75) return null;
 
     return {
-      offset: leftRatio * state.video.duration,
+      offset: leftRatio * total,
       duration,
-      end: (leftRatio + widthRatio) * state.video.duration
+      end: (leftRatio + widthRatio) * total
     };
   }
 
@@ -355,8 +370,8 @@
   function skipTo(targetTime, segment = null) {
     if (!isCurrentVideo()) return;
     const from = state.video.currentTime;
-    const duration = Number.isFinite(state.video.duration) ? state.video.duration : targetTime;
-    const to = Math.min(targetTime, duration);
+    const duration = getVideoDuration();
+    const to = Number.isFinite(duration) ? Math.min(targetTime, duration) : targetTime;
     if (to <= from + 0.5) return;
 
     state.lastSkip = {
@@ -496,7 +511,8 @@
   function skipManualWatchRange() {
     if (!isCurrentVideo() || !state.manualSkipAction) return;
 
-    const to = Math.min(state.manualSkipAction.to, state.video.duration);
+    const duration = getVideoDuration();
+    const to = Number.isFinite(duration) ? Math.min(state.manualSkipAction.to, duration) : state.manualSkipAction.to;
     if (Number.isFinite(to) && to > state.video.currentTime) {
       seekVideo(to, state.video.currentTime);
       showToast(`Skipped to ${formatTime(to)}`, null);
@@ -916,6 +932,7 @@
   if (globalThis.__TVMS_TEST__) {
     Object.assign(globalThis.__TVMS_TEST__, {
       state,
+      getVideoDuration,
       cancelSeekRecoveryOnInput,
       extractTimelineMutedSegments,
       getAudioLevel,

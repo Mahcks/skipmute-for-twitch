@@ -61,12 +61,14 @@ async function main() {
     }
 
     console.log(`Live DOM check passed: SkipMute detected a muted segment on ${vodUrl}`);
+    // video.duration can be Twitch's 2^30-second placeholder; the seekbar shows the VOD's real length.
     await page.waitForFunction(() => {
       const video = document.querySelector("video");
-      return video?.readyState >= 3 && Number.isFinite(video.duration);
+      const shown = Number(document.querySelector('[data-a-target="player-seekbar-duration"]')?.getAttribute("data-a-value"));
+      return video?.readyState >= 3 && shown > 0;
     }, null, { timeout: 60_000 });
     const segment = await page.evaluate(() => {
-      const duration = document.querySelector("video").duration;
+      const duration = Number(document.querySelector('[data-a-target="player-seekbar-duration"]').getAttribute("data-a-value"));
       for (const marker of document.querySelectorAll('[data-a-target="player-seekbar"] .seekbar-bar [data-test-selector="seekbar-segment__segment"]')) {
         const rgb = getComputedStyle(marker).backgroundColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
         const left = marker.style.insetInlineStart || marker.style.left;
